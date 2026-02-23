@@ -5,6 +5,53 @@ Run: modal serve arena_localhost.py &
 Visit: Modal URL
 """
 
+# ========================================================================
+# ARCHITECTURE PATTERN - READ BEFORE ADDING NEW TRAINING FUNCTIONS
+# ========================================================================
+#
+# Each training function MUST follow the SINGLE SOURCE OF TRUTH pattern:
+#
+# 1. Import from canonical modules in train_examples/
+#    - get_*_dataset()         # Dataset factory function
+#    - *Config                 # Configuration dataclass
+#    - Model classes           # Architecture definitions
+#    - Training utilities      # Loss, optimization steps
+#    - Sampling utilities      # Generation/inference
+#
+# 2. Use shared utilities from training_harness/
+#    - init_wandb_run()       # W&B initialization
+#    - exec_model_code()      # Dynamic model loading
+#    - create_metrics_dict()  # Standardized metrics
+#
+# 3. Keep arena functions MINIMAL - orchestration only (<150 lines)
+#    - Configure task (config objects)
+#    - Call factory functions
+#    - Training loop (call imported training_step)
+#    - Generate samples (call imported sample_*)
+#    - Return structured metrics
+#
+# ANTI-PATTERN: Do NOT duplicate dataset/model/training logic!
+# ✗ BAD:  Inline dataset loading, tokenizer setup, training loops (>200 lines)
+# ✓ GOOD: Import from canonical modules, orchestration only (<150 lines)
+#
+# Example:
+#     from train_examples.task import get_task_dataset, TaskConfig, training_step
+#     from training_harness.utils import init_wandb_run
+#
+#     config = TaskConfig(...)
+#     run, run_id, run_url = init_wandb_run(...)
+#     dataset, tokenizer, meta = get_task_dataset(config)
+#     model = ModelClass(...).to(device)
+#
+#     for step in range(max_steps):
+#         loss = training_step(model, optimizer, batch, config, meta)
+#
+#     samples = sample_fn(model, tokenizer, config, meta)
+#     return {"wandb_run_id": run_id, "metrics": {...}, "samples": samples}
+#
+# See: AGENT_NOTES.md, CONTRIBUTING.md, train_examples/
+# ========================================================================
+
 import modal
 from modal import App
 
@@ -897,12 +944,314 @@ def train_gsplat_model(model_code: str, model_name: str):
 
 @app.function(
     image=training_image,
+    gpu="any",
+    timeout=3600,
+    secrets=[modal.Secret.from_name("wandb-secret")]
+)
+def train_block_diffusion_model(model_code: str, model_name: str):
+    """
+    Train Block Diffusion LM - Masked discrete diffusion with Qwen backbone.
+
+    This function uses the canonical block_diffusion_task module which implements:
+    - Masked diffusion with <MASK> token
+    - Blockwise attention (prefix causal + block bidirectional)
+    - Qwen 1.8B backbone adaptation
+    - Progressive unmasking sampler
+
+    Architecture:
+        from train_examples.block_diffusion_task import (
+            get_block_diffusion_dataset,  # Dataset factory
+            BlockDiffusionConfig,          # Configuration
+            BlockDiffusionWrapper,         # Model wrapper
+            diffusion_loss_step,           # Training step
+            sample_block                   # Generation
+        )
+
+    Args:
+        model_code (str): Python code defining BlockDiffusionWrapper customization
+                         (usually empty - uses default Qwen adapter)
+        model_name (str): W&B tracking name
+
+    Returns:
+        dict: {wandb_run_id, wandb_url, metrics, samples}
+    """
+    import torch
+    import time
+    import wandb
+
+    # Import from canonical module - SINGLE SOURCE OF TRUTH
+    from train_examples.block_diffusion_task import (
+        get_block_diffusion_dataset,
+        BlockDiffusionConfig,
+        BlockDiffusionWrapper,
+        diffusion_loss_step,
+        sample_block,
+        build_tokenizer_with_special_tokens
+    )
+    from training_harness.utils import init_wandb_run
+    from transformers import AutoModelForCausalLM
+
+    train_start_time = time.time()
+
+    # Configuration
+    config = BlockDiffusionConfig(
+        max_train_samples=5000,  # Arena speed
+        max_steps=1000,          # Reduced for demo
+        batch_size=4,            # Memory friendly
+        max_seq_len=256,
+        block_size_tokens=32,
+        diff_T=10
+    )
+
+    # Initialize W&B
+    run, run_id, run_url = init_wandb_run(
+        project="rl-researcher-arena",
+        model_name=model_name,
+        task_name="block_diffusion",
+        config=config.__dict__
+    )
+
+    print(f"[{model_name}] Starting Block Diffusion training...")
+    print(f"[{model_name}] W&B: {run_url}")
+
+    # Dataset from canonical source
+    dataset, tokenizer, token_meta = get_block_diffusion_dataset(config)
+
+    # Model setup
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[{model_name}] Loading Qwen-1.5-1.8B backbone...")
+
+    qwen_model = AutoModelForCausalLM.from_pretrained(config.pretrained_model_name)
+    qwen_model.resize_token_embeddings(token_meta["vocab_size"])
+
+    model = BlockDiffusionWrapper(config, qwen_model).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
+
+    # Training loop
+    print(f"[{model_name}] Training for {config.max_steps} steps...")
+    model.train()
+
+    from torch.utils.data import DataLoader
+    loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, drop_last=True)
+    loader_iter = iter(loader)
+
+    for step in range(config.max_steps):
+        try:
+            batch = next(loader_iter)
+        except StopIteration:
+            loader_iter = iter(loader)
+            batch = next(loader_iter)
+
+        loss = diffusion_loss_step(model, batch, config, token_meta, device)
+
+        optimizer.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
+        optimizer.step()
+
+        if step % 10 == 0:
+            wandb.log({"train_loss": loss.item(), "step": step})
+            print(f"[{model_name}] Step {step}/{config.max_steps}, Loss: {loss.item():.4f}")
+
+    training_time_seconds = time.time() - train_start_time
+
+    # Generate samples
+    print(f"[{model_name}] Generating samples via progressive unmasking...")
+    model.eval()
+    samples = []
+
+    with torch.no_grad():
+        for i in range(5):
+            generated_ids = sample_block(
+                model, tokenizer, config, token_meta,
+                seq_len=128, device=device
+            )
+            text = tokenizer.decode(generated_ids, skip_special_tokens=True)
+            samples.append(text)
+            print(f"Sample {i+1}: {text[:100]}...")
+
+    wandb.log({"samples": wandb.Table(data=[[s] for s in samples], columns=["text"])})
+
+    metrics = {
+        "wandb_run_id": run_id,
+        "wandb_url": run_url,
+        "metrics": {
+            "final_train_loss": loss.item(),
+            "training_time_seconds": training_time_seconds,
+            "total_steps": config.max_steps,
+        },
+        "samples": samples
+    }
+
+    wandb.finish()
+    return metrics
+
+
+@app.function(
+    image=training_image,
+    gpu="T4",
+    timeout=1800,
+    secrets=[modal.Secret.from_name("wandb-secret")]
+)
+def train_confidence_diffusion_model(model_code: str, model_name: str):
+    """
+    Train Confidence Diffusion LM - Continuous α-based diffusion.
+
+    This function uses the canonical confidence_diffusion_task module which implements:
+    - Continuous noise levels α ∈ [0,1]
+    - Dual prediction: vocab + confidence
+    - Parallel refinement (non-autoregressive)
+    - Custom transformer with α conditioning
+
+    Architecture:
+        from train_examples.confidence_diffusion_task import (
+            get_confidence_diffusion_dataset,  # Dataset factory
+            ConfidenceDiffusionConfig,         # Configuration
+            DiffusionTransformer,              # Model
+            training_step,                     # Training step
+            sample_text                        # Generation
+        )
+
+    Args:
+        model_code (str): Python code defining DiffusionTransformer customization
+                         (usually empty - uses default architecture)
+        model_name (str): W&B tracking name
+
+    Returns:
+        dict: {wandb_run_id, wandb_url, metrics, samples}
+    """
+    import torch
+    import time
+    import wandb
+
+    # Import from canonical module - SINGLE SOURCE OF TRUTH
+    from train_examples.confidence_diffusion_task import (
+        get_confidence_diffusion_dataset,
+        ConfidenceDiffusionConfig,
+        DiffusionTransformer,
+        training_step,
+        sample_text,
+        build_tokenizer
+    )
+    from training_harness.utils import init_wandb_run
+
+    train_start_time = time.time()
+
+    # Configuration
+    config = ConfidenceDiffusionConfig(
+        max_train_samples=5000,  # Arena speed
+        max_steps=1000,          # Reduced for demo
+        batch_size=16,
+        max_seq_len=64,
+        d_model=256,
+        n_heads=4,
+        n_layers=4,
+        decode_steps=8
+    )
+
+    # Initialize W&B
+    run, run_id, run_url = init_wandb_run(
+        project="rl-researcher-arena",
+        model_name=model_name,
+        task_name="confidence_diffusion",
+        config=config.__dict__
+    )
+
+    print(f"[{model_name}] Starting Confidence Diffusion training...")
+    print(f"[{model_name}] W&B: {run_url}")
+
+    # Dataset from canonical source
+    dataset, tokenizer, token_meta = get_confidence_diffusion_dataset(config)
+
+    # Model setup
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"[{model_name}] Building DiffusionTransformer...")
+
+    model = DiffusionTransformer(
+        vocab_size=token_meta["vocab_size"],
+        d_model=config.d_model,
+        n_heads=config.n_heads,
+        n_layers=config.n_layers,
+        max_seq_len=config.max_seq_len,
+        pad_id=token_meta["pad_id"]
+    ).to(device)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
+
+    # Training loop
+    print(f"[{model_name}] Training for {config.max_steps} steps...")
+    model.train()
+
+    from torch.utils.data import DataLoader
+    loader = DataLoader(dataset, batch_size=config.batch_size, shuffle=True, drop_last=True)
+    loader_iter = iter(loader)
+
+    for step in range(config.max_steps):
+        try:
+            batch = next(loader_iter)
+        except StopIteration:
+            loader_iter = iter(loader)
+            batch = next(loader_iter)
+
+        loss = training_step(model, optimizer, batch.to(device), config, token_meta)
+
+        if step % 10 == 0:
+            wandb.log({"train_loss": loss, "step": step})
+            print(f"[{model_name}] Step {step}/{config.max_steps}, Loss: {loss:.4f}")
+
+    training_time_seconds = time.time() - train_start_time
+
+    # Generate samples
+    print(f"[{model_name}] Generating samples via parallel refinement...")
+    model.eval()
+    samples = []
+
+    with torch.no_grad():
+        for i in range(5):
+            text = sample_text(
+                model, tokenizer, config, token_meta,
+                num_samples=1, max_len=50, device=device
+            )[0]
+            samples.append(text)
+            print(f"Sample {i+1}: {text[:100]}...")
+
+    wandb.log({"samples": wandb.Table(data=[[s] for s in samples], columns=["text"])})
+
+    metrics = {
+        "wandb_run_id": run_id,
+        "wandb_url": run_url,
+        "metrics": {
+            "final_train_loss": loss,
+            "training_time_seconds": training_time_seconds,
+            "total_steps": config.max_steps,
+        },
+        "samples": samples
+    }
+
+    wandb.finish()
+    return metrics
+
+
+@app.function(
+    image=training_image,
     gpu="T4",
     timeout=600,
     secrets=[modal.Secret.from_name("wandb-secret")]
 )
 def train_diffusion_llm(model_code: str, model_name: str):
     """
+    DEPRECATED: Use train_block_diffusion_model or train_confidence_diffusion_model instead.
+
+    This function contains monolithic code (368 lines) that duplicates logic from
+    canonical modules. The new functions import from:
+        - train_examples/block_diffusion_task.py (masked discrete, Qwen backbone)
+        - train_examples/confidence_diffusion_task.py (continuous α diffusion)
+
+    This function is kept for backward compatibility but should not be used.
+    It will be removed in a future version.
+
+    ---
+
     Train Diffusion LLM model following 10-step MTF pattern.
 
     Pattern Reference: examples/modal_training_function_template.py

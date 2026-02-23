@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "run-safe-tools": {
+      "command": "/Users/nicholasbardy/git/mlops_mcp/.venv/bin/python3",
+      "args": ["/Users/nicholasbardy/git/mlops_mcp/mcp_run_safe_server.py"],
+      "env": {}
+    },
+    "mlops-modal-jobs": {
+      "command": "/Users/nicholasbardy/git/mlops_mcp/.venv/bin/python3",
+      "args": ["/Users/nicholasbardy/git/mlops_mcp/mlops_mcp_server.py"],
+      "env": {}
+    }
+  }
+}

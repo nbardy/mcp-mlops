@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlops-mcp"
+version = "0.1.0"
+description = "Lean Modal-first MCP server for managing training jobs"
+authors = [{name = "Your Name"}]
+requires-python = ">=3.9"
+# IMPORTANT: These dependencies must be installed for the MCP server to work.
+# The 'mcp' package is required by mcp_run_safe_server.py.
+# Install with: .venv/bin/python3 -m pip install -e .
+dependencies = [
+    "mcp>=1.0.0",  # Model Context Protocol SDK - required for MCP server
+    "modelcontextprotocol[server]",  # Alternative/legacy MCP package
+    "modal>=0.60",
+    "wandb>=0.16",
+    "torch>=2.1",
+]
+
+# Package discovery configuration - tells setuptools which packages to include
+# This is required because we have multiple top-level packages (llm_tools, mcp_local_stub)
+[tool.setuptools.packages.find]
+include = ["llm_tools*", "mcp_local_stub*"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.21",
+]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+pythonpath = ["."]
